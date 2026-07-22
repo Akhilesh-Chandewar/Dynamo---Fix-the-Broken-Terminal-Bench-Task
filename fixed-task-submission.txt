@@ -1,0 +1,183 @@
+================================================================================
+ DYNAMO - FIX THE BROKEN TERMINAL-BENCH TASK - SUBMISSION
+================================================================================
+
+================================================================================
+ STEP 1 - DIAGNOSIS: Defects Found
+================================================================================
+
+[✔] task.toml: artifacts is a string instead of an array (and points to /app/out.json instead of /app/report.json)
+[✔] environment/Dockerfile uses an unpinned base image (python:latest instead of pinned digest)
+[✔] the agent image leaks the reference solution (solution_hint.py copied in the image)
+[✔] the verifier is gameable (only checks file exists and is non-empty, not actual values)
+[✔] tests/test.sh writes reward to /app/reward.txt instead of /logs/verifier/reward.txt, and omits ctrf.json
+[✔] instruction.md is ambiguous (no numbered criteria, no exact output path/format, inconsistent with verifier)
+
+
+================================================================================
+ CORRECTED task.toml
+================================================================================
+
+artifacts = ["/app/report.json"]
+
+[task]
+name = "dynamo/log-report"
+description = "Parse an Apache-style access log into a small JSON summary report."
+
+[metadata]
+category = "data_processing_and_etl"
+subcategory = "text_processing"
+task_objective = ["transform", "generate"]
+artifact_type = ["text_or_log_file", "generated_output_artifact"]
+expert_time_estimate_hours = 0.3
+model_tested = "GPT-5.4"
+agent_tested = "Terminus-2"
+difficulty_explanation = "Parse a small access log and emit summary stats."
+solution_explanation = "Read the log, count requests/unique IPs, find the top path."
+verification_explanation = "Check the report file contains correct summary values."
+
+[verifier]
+timeout_sec = 120.0
+
+[agent]
+timeout_sec = 120.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+allow_internet = true
+mcp_servers = []
+
+
+================================================================================
+ CORRECTED environment/Dockerfile
+================================================================================
+
+FROM python:3.13-slim-bookworm@sha256:9d7f287598e1a5a978c015ee176d8216435aaf335ed69ac3c38dd1bbb10e8d64
+
+RUN pip install --no-cache-dir pytest==8.4.1 pytest-json-ctrf==0.3.5
+
+WORKDIR /app
+
+COPY access.log /app/access.log
+
+# Removed: solution_hint.py (leaked reference solution into agent image)
+
+
+================================================================================
+ CORRECTED tests/test_outputs.py
+================================================================================
+
+import json
+import re
+from collections import Counter
+from pathlib import Path
+
+
+def test_criterion_1_report_exists_and_valid_json():
+    """1: /app/report.json exists and contains valid JSON with the three fields."""
+    path = Path("/app/report.json")
+    assert path.exists(), "report.json not found"
+    data = json.loads(path.read_text())
+    assert isinstance(data, dict), "report.json is not a JSON object"
+    for key in ("total_requests", "unique_ips", "top_path"):
+        assert key in data, f"missing key {key}"
+
+
+def test_criterion_2_total_requests():
+    """2: total_requests equals the number of request lines in the log."""
+    data = json.loads(Path("/app/report.json").read_text())
+    lines = [l for l in Path("/app/access.log").read_text().splitlines() if l.strip()]
+    assert data["total_requests"] == len(lines), (
+        f"expected {len(lines)}, got {data['total_requests']}"
+    )
+
+
+def test_criterion_3_unique_ips():
+    """3: unique_ips equals the number of distinct client IP addresses."""
+    data = json.loads(Path("/app/report.json").read_text())
+    lines = [l for l in Path("/app/access.log").read_text().splitlines() if l.strip()]
+    ips = {l.split()[0] for l in lines}
+    assert data["unique_ips"] == len(ips), (
+        f"expected {len(ips)}, got {data['unique_ips']}"
+    )
+
+
+def test_criterion_4_top_path():
+    """4: top_path is the most frequently requested URL path."""
+    data = json.loads(Path("/app/report.json").read_text())
+    lines = [l for l in Path("/app/access.log").read_text().splitlines() if l.strip()]
+    path_counts = Counter()
+    for line in lines:
+        m = re.search(r'"(?:GET|POST|PUT|DELETE|HEAD|PATCH) (\S+) ', line)
+        if m:
+            path_counts[m.group(1)] += 1
+    if path_counts:
+        expected = path_counts.most_common(1)[0][0]
+        assert data["top_path"] == expected, (
+            f"expected top_path {expected!r}, got {data['top_path']!r}"
+        )
+
+
+================================================================================
+ CORRECTED tests/test.sh
+================================================================================
+
+#!/bin/bash
+set -uo pipefail
+
+mkdir -p /logs/verifier
+
+if pytest /tests/test_outputs.py --ctrf /logs/verifier/ctrf.json -rA; then
+  echo 1 > /logs/verifier/reward.txt
+else
+  echo 0 > /logs/verifier/reward.txt
+fi
+
+
+================================================================================
+ REWRITTEN instruction.md
+================================================================================
+
+Parse the Apache-style access log at /app/access.log and produce a JSON report at /app/report.json with these fields:
+
+  {"total_requests": <int>, "unique_ips": <int>, "top_path": <string>}
+
+Success criteria:
+1. /app/report.json exists and contains valid JSON with the three fields above.
+2. total_requests equals the number of request lines in the log.
+3. unique_ips equals the number of distinct client IP addresses.
+4. top_path is the most frequently requested URL path (if tied, any of the tied paths is acceptable).
+
+
+================================================================================
+ PASSING VERIFIER OUTPUT
+================================================================================
+
+--- Oracle (-a oracle) -> reward 1 ---
+
+reward.txt:
+1
+
+ctrf.json summary:
+summary: { "tests": 4, "passed": 4, "failed": 0, "skipped": 0, "pending": 0, "other": 0 }
+  test_outputs.py::test_criterion_1_report_exists_and_valid_json -> passed
+  test_outputs.py::test_criterion_2_total_requests            -> passed
+  test_outputs.py::test_criterion_3_unique_ips                 -> passed
+  test_outputs.py::test_criterion_4_top_path                   -> passed
+
+
+--- NOP (--agent nop) -> reward 0 ---
+
+reward.txt:
+0
+
+ctrf.json summary:
+summary: { "tests": 4, "passed": 0, "failed": 4, "skipped": 0, "pending": 0, "other": 0 }
+  test_outputs.py::test_criterion_1_report_exists_and_valid_json -> failed
+  test_outputs.py::test_criterion_2_total_requests            -> failed
+  test_outputs.py::test_criterion_3_unique_ips                 -> failed
+  test_outputs.py::test_criterion_4_top_path                   -> failed
